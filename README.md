@@ -9,6 +9,7 @@ reactive **dashboard** that shows them (Task 8).
 
 ## Contents
 
+- [Network layer](#network-layer)
 - [Task 8: Queue dashboard](#task-8-queue-dashboard)
 - [What's here](#whats-here)
 - [Run it](#run-it)
@@ -20,6 +21,55 @@ reactive **dashboard** that shows them (Task 8).
 - [Storage trade-offs](#storage-trade-offs)
 - [Tests](#tests)
 - [Fixes](#fixes)
+
+## Network layer
+
+The app syncs with a local mock server over real HTTP and stays usable on a
+2G connection: every action is saved on the phone first, and the network
+catches up in the background.
+
+| Requirement | Where |
+|---|---|
+| Mock API client and local JSON server | [`api_client.dart`](lib/core/network/api_client.dart), [`queue_api.dart`](lib/features/queue/data/remote/queue_api.dart), [`mock_queue_server.dart`](lib/features/queue/data/remote/mock_queue_server.dart) |
+| Timeouts, and retries with exponential backoff | `NetworkTimeouts` and `RetryPolicy` in [`api_client.dart`](lib/core/network/api_client.dart) |
+| Online/offline toggle | [`network_monitor.dart`](lib/core/network/network_monitor.dart), [`network_sheet.dart`](lib/features/queue/presentation/widgets/network_sheet.dart) |
+| Optimistic updates | [`queue_sync_service.dart`](lib/features/queue/data/sync/queue_sync_service.dart) |
+| Payload size measured and logged | `SyncPayload`, [`sync_payload_test.dart`](test/features/queue/sync_payload_test.dart) |
+
+- **Timeouts:** 10 s to connect, 30 s for a whole attempt.
+- **Retries:** up to 4 attempts, waiting about 1, 2, then 4 s (half of each
+  wait is random), or longer if the server sends `Retry-After`. Only failures
+  that may pass are retried: no connection, timeout, 5xx, 429.
+- **Optimistic updates:** a ticket shows at once as `A-…` and gets its number
+  when the server accepts it. If the server refuses, the change is undone and
+  the user is told why.
+- **Small syncs:** after the first download, only changes are sent, gzipped.
+
+### Payload of a standard sync
+
+Measured by `flutter test test/features/queue/sync_payload_test.dart`, with
+1000 tickets on the server and no random faults. Sizes are message bodies;
+HTTP headers add roughly 200 bytes per response.
+
+| Sync | Sent | Received (gzip) | Before gzip | Time on 2G |
+|---|---|---|---|---|
+| First sync (217 tickets) | 0 B | 2.7 KB | 27.0 KB | 1.6 s |
+| Next customer served | 0 B | 277 B | 664 B | 1.1 s |
+| Take a ticket | 104 B | 382 B | 574 B | 2.1 s |
+
+The app logs the same figures after each sync (`queue.sync` in DevTools) and
+shows the last one in the network panel.
+
+### Run the server on its own
+
+```bash
+dart run tool/mock_server.dart --port 8080 --profile 2g
+curl -s --compressed 'http://127.0.0.1:8080/v1/sync?since=0'
+```
+
+The mock server keeps its data in memory, so it starts fresh with the app. A
+ticket the user was waiting with is sent again and gets a new number at the
+end of the line.
 
 ## Task 8: Queue dashboard
 
@@ -38,8 +88,8 @@ data is being prepared.
 
 ```
  any write ──▶ SQLite ──▶ repository.changes ──▶ DashboardController ──▶ screen
- (user, sync,           (one event per          (re-reads, builds one   (rebuilds only
-  simulator)             committed write)         DashboardState)          if it changed)
+ (user or sync)         (one event per          (re-reads, builds one   (rebuilds only
+                         committed write)         DashboardState)          if it changed)
 ```
 
 - **The database announces its own changes.** sqflite can't watch queries,
@@ -63,7 +113,7 @@ data is being prepared.
 
 | State | What the user sees |
 |---|---|
-| Loading | A pulsing outline of the dashboard and "Preparing your offline queue…" (first launch builds 1000 sample tickets). |
+| Loading | A pulsing outline of the dashboard and "Preparing your offline queue…" (first launch waits for the first sync). |
 | Empty, offices saved | "You're not in a queue" and **Take a ticket**: pick an open office and service. |
 | Empty, nothing saved | "No office data yet. Connect once…". |
 | Ready, waiting | The Queue Position and Wait Time cards, side by side on wide screens. |
@@ -88,12 +138,10 @@ server assigns its number.
 
 ### Staying responsive
 
-- **No work before the first frame.** `main()` opens the database and shows
-  the UI straight away. The first-launch sample data is prepared after that,
-  while the loading state is showing.
-- **Heavy work off the UI thread.** The 1000 sample tickets are generated on
-  a background isolate (`Isolate.run`), so the loading animation never
-  stutters.
+- **Stored data first.** After the first launch the dashboard shows what is
+  saved on the phone straight away and syncs in the background.
+- **Heavy work off the UI thread.** The mock server runs on its own isolate,
+  and large responses are unzipped and parsed on a background isolate.
 - **Fewer trips to the database.** Saves are batched: 1000 tickets are two
   database calls instead of 2000, inside one transaction. The sample-data
   script went from about 1170 ms to 815 ms.
@@ -103,18 +151,12 @@ server assigns its number.
 
 ### Try it
 
-`flutter run`, then use the two buttons in the app bar. They play the part
-of the server, writing queue updates into local storage just as a sync
-would, so you can watch the dashboard react:
+`flutter run`, then use the buttons in the app bar:
 
-- **Next customer:** the line moves by one. Any ticket taken offline is
-  synced and gets its number.
-- **Play/pause:** the line moves every 3 seconds until the user is called,
-  served, and back to the empty state.
-
-During office hours the sample data is "as of now". Outside them it is as of
-12:30, so the dashboard shows the out-of-date warning until the queue next
-moves.
+- **Network (2G):** switch Offline mode on or off, simulate Wi-Fi, 3G, 2G or
+  no signal, and see the size of the last sync.
+- **Next customer:** the line moves by one on the server, then the app syncs.
+- **Play/pause:** the line moves every 5 seconds.
 
 ## What's here
 
@@ -127,9 +169,10 @@ moves.
 
 ```
 lib/
-├── main.dart                         Opens the database, shows the dashboard,
-│                                     prepares sample data on first launch
-├── core/database/queue_database.dart Schema, indexes, migrations
+├── main.dart                         Starts storage, mock server, sync and UI
+├── core/
+│   ├── database/queue_database.dart  Schema, indexes, migrations
+│   └── network/                      API client, network monitor
 └── features/queue/
     ├── domain/                       Plain Dart, no Flutter or database code
     │   ├── entities/                 Ticket, OfficeStatus, QueuePosition, enums
@@ -138,19 +181,24 @@ lib/
     │   ├── sqlite_queue_repository.dart
     │   ├── row_mappers.dart          Entity <-> database row
     │   ├── sample_data_generator.dart
-    │   └── queue_simulator.dart      Demo: moves the queue like a sync would
+    │   ├── remote/                   Mock server, its API and JSON format
+    │   └── sync/                     Background sync
     └── presentation/
         ├── queue_dashboard_screen.dart   The main screen
         ├── dashboard_controller.dart     Watches storage, publishes state
         ├── dashboard_state.dart          Loading / Empty / Ready / Error
+        ├── demo_controller.dart          Demo buttons
         └── widgets/
             ├── queue_position_card.dart  Queue Position widget
             ├── wait_time_card.dart       Wait Time widget
             ├── dashboard_skeleton.dart   Loading state
             ├── empty_queue_view.dart     Empty state + take a ticket
             ├── office_status_tile.dart
+            ├── network_sheet.dart        Network panel
+            ├── sync_status_banner.dart
             └── format.dart
 tool/generate_sample_data.dart        1000-row generator script
+tool/mock_server.dart                 The mock server on its own
 sample_data/                          Generated queue_sample.db and .json
 docs/storage-tradeoffs.md
 ```
@@ -162,14 +210,13 @@ Requires Flutter 3.35 (Dart 3.9).
 ```bash
 flutter pub get
 flutter run                                    # the app (iOS or Android)
-flutter test                                   # 39 tests
+flutter test                                   # 81 tests
 dart run tool/generate_sample_data.dart        # regenerate sample_data/
 ```
 
-On first launch the app shows its loading state while it fills the empty
-database with a day of sample data (1000 tickets, 4 offices), then shows the
-user's ticket, place in line, estimated wait and every office's status, all
-read from local storage. The app makes no network calls.
+On first launch the app shows its loading state until the first sync has
+downloaded the queue from the mock server. After that everything on screen is
+read from local storage.
 
 ## Entities
 
@@ -224,7 +271,7 @@ Not stored; built by the repository from a ticket and its office.
 
 ## Database schema
 
-SQLite, version 1, defined in
+SQLite, version 2, defined in
 [`queue_database.dart`](lib/core/database/queue_database.dart).
 
 ```
@@ -248,6 +295,7 @@ office_status (1) ───< tickets (many)
 | `idx_tickets_mine`, `idx_tickets_pending` | Quick lookups of "my tickets" and unsynced changes. |
 | CHECK on `status`, `sync_state`, `is_open`, `is_mine` | Only known values can be stored. |
 | Foreign key `tickets.office_id` | Tickets always belong to a known office. |
+| `sync_meta` table (key, value) | Sync bookkeeping, such as how far this phone has read the server's changes. |
 
 To change the schema, raise `QueueDatabase.version` and add that version's
 SQL steps; existing installs run only the new steps.
@@ -273,13 +321,13 @@ SQL steps; existing installs run only the new steps.
     estimated position at the end of the line. The server assigns the real
     number later (`markSynced(id, assignedNumber: 42)`).
   - *Cancel:* a synced ticket becomes `cancelled` + `pendingCancel`, and
-    everyone behind moves up. A ticket the server never saw is just deleted.
+    everyone behind moves up. A ticket that was never sent is just deleted.
 - **Sync outbox.** `getPendingChanges()` lists what to send when the
   connection returns; `markSynced()` clears each item. If the server's
   number is already used in that line, `markSynced()` throws a
-  `QueueException` and leaves the ticket pending. A sync service
-  (not part of this task) would call these, then save the server's latest
-  tickets and office statuses.
+  `QueueException` and leaves the ticket pending. The background sync uses
+  `takeChangesToSend()` and `applyServerChanges()`; see
+  [Network layer](#network-layer).
 
 ## Repository
 
@@ -302,6 +350,8 @@ pattern.
 | `recomputePositions(officeId, date, now:)` | Recalculate positions from local data. |
 | `requestTicketOffline(...)`, `cancelMyTicket(...)` | Offline actions. |
 | `getPendingChanges()`, `markSynced(id, assignedNumber:)` | Sync outbox. `markSynced` throws `QueueException` for an unknown ticket or a number already in use. |
+| `takeChangesToSend()`, `applyServerChanges(...)`, `rollbackPendingChange(...)` | Used by the background sync: send, merge the server's data, undo a refused change. |
+| `readMeta(key)`, `writeMeta(key, value)` | Sync bookkeeping. |
 | `countTickets()` | Row count. |
 
 Implemented by
@@ -359,15 +409,20 @@ Hive, Isar and shared_preferences, and the costs of this choice, is in
 
 ## Tests
 
-`flutter test` runs 39 tests:
+`flutter test` runs 81 tests:
 
 | File | Covers |
 |---|---|
 | `entities_test.dart` | Ticket codes, statuses, wait estimate, staleness |
 | `sqlite_queue_repository_test.dart` | Office upsert, line order, positions, my position and how fresh it is, one active ticket per office, unique numbers, offline ticket and sync (including a clashing number), cancel, one change event per write and none for a failed write, `saveQueueUpdate`, data kept after reopening |
 | `sample_data_generator_test.dart` | Exactly 1000 rows, same seed = same data, any time after opening with no future tickets, loaded data is consistent |
-| `dashboard_controller_test.dart` | Against real SQLite: loading until ready, preparation errors shown, state follows storage (take, sync, move up, cancel) with no refresh calls, bursts of writes coalesced, no rebuild for unchanged data, warning appears as data ages, the simulator moving the user to called and done |
+| `dashboard_controller_test.dart` | Against real SQLite: loading until ready, preparation errors shown, state follows storage (take, sync, move up, cancel) with no refresh calls, bursts of writes coalesced, no rebuild for unchanged data, warning appears as data ages, the queue moving on the server reaching the screen |
 | `queue_dashboard_screen_test.dart` | Loading skeleton, both custom widgets' text, live update when storage changes (position, "You're next", called), out-of-date warning, take and cancel a ticket, error message, no-data empty state, side-by-side layout on wide screens |
+| `api_client_test.dart`, `network_monitor_test.dart` | Timeouts, retries, backoff, Offline mode, reachability checks |
+| `mock_queue_server_test.dart` | The server's API and simulated networks |
+| `queue_sync_service_test.dart` | Optimistic updates, undo, offline changes, lost answers, syncing on 2G |
+| `sync_edge_cases_test.dart` | Server restarts, cancelling while a ticket is being sent, HTML error pages, stalled downloads |
+| `sync_payload_test.dart` | Measures sync payloads on Wi-Fi and 2G |
 
 ## Fixes
 

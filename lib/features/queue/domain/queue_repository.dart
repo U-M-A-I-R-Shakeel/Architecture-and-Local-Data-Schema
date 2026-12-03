@@ -85,17 +85,62 @@ abstract interface class QueueRepository {
   });
 
   /// Cancels one of the user's tickets. Synced tickets become
-  /// `pendingCancel`; tickets the server never saw are deleted.
+  /// `pendingCancel`; tickets that were never sent are deleted.
   Future<void> cancelMyTicket(String ticketId, {required DateTime now});
 
   /// Local changes the server hasn't received yet, oldest first.
   Future<List<Ticket>> getPendingChanges();
+
+  /// [getPendingChanges], remembering that they are about to be sent. From
+  /// then on the server may have a new ticket even if its answer never
+  /// arrives, so [cancelMyTicket] tells the server instead of just deleting.
+  Future<List<Ticket>> takeChangesToSend();
 
   /// Records that the server accepted a pending change. [assignedNumber] is
   /// the number the server gave a ticket created offline.
   Future<void> markSynced(String ticketId, {int? assignedNumber});
 
   Future<int> countTickets();
+
+  // Sync with the server ---------------------------------------------------
+
+  /// Merges data received from the server, in one transaction:
+  ///
+  /// * offices are saved and, with [markOfficesSynced], every office is
+  ///   marked as synced at [now] (a completed pull confirms that whatever
+  ///   isn't in the update is still current; a push result alone doesn't);
+  /// * tickets are saved, except that a ticket with an unsent local change
+  ///   keeps that change: the user's intent wins until the server has
+  ///   received it. Ids in [confirmedIds] are changes the server has just
+  ///   accepted, so the server's version replaces the local one;
+  /// * the user's own tickets stay marked as theirs;
+  /// * with [replaceAll], [tickets] is everything active on the server, so
+  ///   other synced tickets are removed. If the user was waiting with one of
+  ///   them today, it is sent again: the server answers with its real state,
+  ///   or takes it as new if it lost its data;
+  /// * positions are recalculated.
+  Future<void> applyServerChanges({
+    List<OfficeStatus> offices = const [],
+    List<Ticket> tickets = const [],
+    Set<String> confirmedIds = const {},
+    bool markOfficesSynced = true,
+    bool replaceAll = false,
+    required DateTime now,
+  });
+
+  /// Undoes an optimistic change the server refused. With [serverVersion]
+  /// the ticket goes back to what the server says (e.g. a cancel refused
+  /// because the ticket was already called); without it the ticket is
+  /// removed (e.g. a ticket taken at an office that turned out closed).
+  Future<void> rollbackPendingChange(
+    String ticketId, {
+    Ticket? serverVersion,
+    required DateTime now,
+  });
+
+  /// Small key/value store for sync bookkeeping, such as the sync cursor.
+  Future<String?> readMeta(String key);
+  Future<void> writeMeta(String key, String value);
 
   /// Stops [changes]. Call when the app shuts down.
   Future<void> dispose();

@@ -75,6 +75,7 @@ class Ticket {
     int? counter,
     int? Function()? position,
     DateTime? Function()? positionUpdatedAt,
+    bool? isMine,
     SyncState? syncState,
     DateTime? updatedAt,
   }) => Ticket(
@@ -92,7 +93,7 @@ class Ticket {
     positionUpdatedAt: positionUpdatedAt == null
         ? this.positionUpdatedAt
         : positionUpdatedAt(),
-    isMine: isMine,
+    isMine: isMine ?? this.isMine,
     syncState: syncState ?? this.syncState,
     updatedAt: updatedAt ?? this.updatedAt,
   );

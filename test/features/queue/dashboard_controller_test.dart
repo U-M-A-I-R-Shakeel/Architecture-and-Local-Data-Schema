@@ -1,9 +1,12 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
-import 'package:queue_system/features/queue/data/queue_simulator.dart';
-import 'package:queue_system/features/queue/data/sample_data_generator.dart';
+import 'package:queue_system/core/network/api_client.dart';
+import 'package:queue_system/features/queue/data/remote/mock_queue_server.dart';
+import 'package:queue_system/features/queue/data/remote/queue_api.dart';
 import 'package:queue_system/features/queue/data/sqlite_queue_repository.dart';
+import 'package:queue_system/features/queue/data/sync/queue_sync_service.dart';
 import 'package:queue_system/features/queue/domain/entities/enums.dart';
 import 'package:queue_system/features/queue/domain/queue_repository.dart';
 import 'package:queue_system/features/queue/presentation/dashboard_controller.dart';
@@ -132,33 +135,59 @@ void main() {
     expect((c.state as DashboardReady).isStale, isTrue);
   });
 
-  test('the simulator moves the user up until called, then done', () async {
-    await loadSampleData(repo, generateSampleQueueData(count: 200, now: now));
+  test('the queue moving on the server reaches the screen via sync', () async {
+    final server = await MockQueueServer.start(
+      random: Random(2),
+      ticketCount: 200,
+    );
+    final client = ApiClient(baseUrl: server.baseUrl);
+    final sync = QueueSyncService(
+      repository: repo,
+      api: QueueApi(client),
+      interval: const Duration(hours: 1),
+    );
+    addTearDown(() async {
+      sync.dispose();
+      client.close();
+      await server.close();
+    });
+    clock = DateTime.now();
     final c = controller();
     await c.start();
-    final sim = QueueSimulator(repo, clock: () => clock);
-    addTearDown(sim.dispose);
-
-    var s = c.state as DashboardReady;
-    final start = s.position!.position;
-    await sim.advance();
+    await sync.syncNow();
     await settle();
+    expect(c.state, isA<DashboardEmpty>());
+
+    // Optimistic: on screen at once, before the server knows.
+    await c.takeTicket('main', 'A');
+    await settle();
+    expect((c.state as DashboardReady).ticket.code, 'A-…');
+
+    await sync.syncNow();
+    await settle();
+    var s = c.state as DashboardReady;
+    expect(s.ticket.number, isNotNull);
+    final start = s.position!.position;
+
+    Future<void> serveNext() async {
+      server.advance(officeId: 'main', serviceCode: 'A');
+      await sync.syncNow();
+      await settle();
+    }
+
+    await serveNext();
     s = c.state as DashboardReady;
     expect(s.position!.position, start - 1);
-    expect(s.office!.syncedAt, clock);
 
     for (var i = 0; i < start - 1; i++) {
-      await sim.advance();
+      await serveNext();
     }
-    await settle();
     s = c.state as DashboardReady;
     expect(s.ticket.status, TicketStatus.called);
-    expect(s.position, isNull);
     expect(s.ticket.counter, isNotNull);
 
-    await sim.advance(); // at the counter
-    await sim.advance(); // finished
-    await settle();
+    await serveNext(); // at the counter
+    await serveNext(); // finished
     expect(c.state, isA<DashboardEmpty>());
   });
 

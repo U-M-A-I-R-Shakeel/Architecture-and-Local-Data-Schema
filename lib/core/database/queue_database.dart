@@ -6,19 +6,24 @@ import 'package:sqflite_common/sqlite_api.dart';
 /// in plain Dart tools and tests (sqflite_common_ffi).
 abstract final class QueueDatabase {
   static const fileName = 'queue.db';
-  static const version = 1;
+  static const version = 2;
 
-  static Future<Database> open(DatabaseFactory factory, String path) =>
-      factory.openDatabase(
-        path,
-        options: OpenDatabaseOptions(
-          version: version,
-          singleInstance: false,
-          onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
-          onCreate: (db, _) => _migrate(db, 0, version),
-          onUpgrade: _migrate,
-        ),
-      );
+  /// Opens (creating or upgrading) the database. [atVersion] is for tests
+  /// that need an older schema, e.g. to check an upgrade.
+  static Future<Database> open(
+    DatabaseFactory factory,
+    String path, {
+    int atVersion = version,
+  }) => factory.openDatabase(
+    path,
+    options: OpenDatabaseOptions(
+      version: atVersion,
+      singleInstance: false,
+      onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
+      onCreate: (db, _) => _migrate(db, 0, atVersion),
+      onUpgrade: _migrate,
+    ),
+  );
 
   /// Runs each schema step after [from] up to [to]. Add a new entry to
   /// [_steps] and raise [version] to change the schema.
@@ -89,6 +94,15 @@ abstract final class QueueDatabase {
       '''
       CREATE INDEX idx_tickets_pending ON tickets (sync_state)
       WHERE sync_state != 'synced' ''',
+    ],
+    // Sync bookkeeping, e.g. how far this device has read the server's
+    // change feed ("sync_cursor"), so each sync downloads only what changed.
+    2: [
+      '''
+      CREATE TABLE sync_meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )''',
     ],
   };
 }

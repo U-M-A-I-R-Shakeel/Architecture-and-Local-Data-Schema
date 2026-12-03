@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:queue_system/core/database/queue_database.dart';
 import 'package:queue_system/features/queue/data/sqlite_queue_repository.dart';
 import 'package:queue_system/features/queue/domain/entities/enums.dart';
 import 'package:queue_system/features/queue/domain/entities/ticket.dart';
@@ -350,6 +351,117 @@ void main() {
       expect(await positions(), {'A-001': null, 'A-002': 1, 'A-003': 2});
     },
   );
+
+  group('merging server data', () {
+    test(
+      'keeps "mine" and unsent local changes; confirmed ones update',
+      () async {
+        await repo.saveTickets([
+          ticket(1),
+          ticket(2, mine: true),
+          ticket(3, mine: true, officeId: 'north'),
+        ]);
+        await repo.cancelMyTicket('north-A-3', now: now); // pending cancel
+        final later = now.add(const Duration(minutes: 1));
+
+        // The server still has north-A-3 waiting (it hasn't seen the cancel),
+        // calls main-A-2, and sends main-A-1 as served.
+        await repo.applyServerChanges(
+          tickets: [
+            ticket(1, status: TicketStatus.completed),
+            ticket(2, status: TicketStatus.called),
+            ticket(3, officeId: 'north'),
+          ],
+          now: later,
+        );
+        expect(
+          (await repo.getTicket('main-A-1'))!.status,
+          TicketStatus.completed,
+        );
+        final mine = (await repo.getTicket('main-A-2'))!;
+        expect(mine.status, TicketStatus.called);
+        expect(mine.isMine, isTrue, reason: 'still mine after the merge');
+        final cancelled = (await repo.getTicket('north-A-3'))!;
+        expect(
+          cancelled.status,
+          TicketStatus.cancelled,
+          reason: 'local intent kept',
+        );
+        expect(cancelled.syncState, SyncState.pendingCancel);
+
+        // Once the server confirms the cancel, its version wins.
+        await repo.applyServerChanges(
+          tickets: [
+            ticket(3, officeId: 'north', status: TicketStatus.cancelled),
+          ],
+          confirmedIds: {'north-A-3'},
+          now: later,
+        );
+        final confirmed = (await repo.getTicket('north-A-3'))!;
+        expect(confirmed.syncState, SyncState.synced);
+        expect(confirmed.isMine, isTrue);
+      },
+    );
+
+    test('a completed pull marks every office as synced now', () async {
+      final later = now.add(const Duration(minutes: 10));
+      await repo.applyServerChanges(now: later, markOfficesSynced: false);
+      expect((await repo.getOfficeStatus('north'))!.syncedAt, now);
+      await repo.applyServerChanges(now: later);
+      expect((await repo.getOfficeStatus('north'))!.syncedAt, later);
+    });
+
+    test(
+      'rollback removes a refused new ticket or restores the server one',
+      () async {
+        final t = await repo.requestTicketOffline(
+          officeId: 'main',
+          serviceCode: 'A',
+          now: now,
+        );
+        await repo.rollbackPendingChange(t.id, now: now);
+        expect(await repo.getTicket(t.id), isNull);
+
+        await repo.saveTickets([ticket(5, mine: true)]);
+        await repo.cancelMyTicket('main-A-5', now: now);
+        await repo.rollbackPendingChange(
+          'main-A-5',
+          serverVersion: ticket(5, status: TicketStatus.called),
+          now: now,
+        );
+        final back = (await repo.getTicket('main-A-5'))!;
+        expect(back.status, TicketStatus.called);
+        expect(back.isMine, isTrue);
+        expect(back.syncState, SyncState.synced);
+      },
+    );
+
+    test('sync bookkeeping is stored', () async {
+      expect(await repo.readMeta('sync_cursor'), isNull);
+      await repo.writeMeta('sync_cursor', '42');
+      await repo.writeMeta('sync_cursor', '43');
+      expect(await repo.readMeta('sync_cursor'), '43');
+    });
+  });
+
+  test('upgrading a version 1 database keeps its data', () async {
+    final dir = Directory.systemTemp.createTempSync('queue_db_v1');
+    addTearDown(() => dir.deleteSync(recursive: true));
+    final path = '${dir.path}/queue.db';
+    sqfliteFfiInit();
+    final v1 = await QueueDatabase.open(databaseFactoryFfi, path, atVersion: 1);
+    final v1Repo = SqliteQueueRepository(v1);
+    await v1Repo.saveOfficeStatuses([office('main')]);
+    await v1Repo.saveTickets([ticket(1, mine: true)]);
+    await v1.close();
+
+    final (v2, v2Repo) = await openRepo(path);
+    expect(await v2.getVersion(), 2);
+    expect((await v2Repo.getTicket('main-A-1'))!.isMine, isTrue);
+    await v2Repo.writeMeta('sync_cursor', '1');
+    expect(await v2Repo.readMeta('sync_cursor'), '1');
+    await v2.close();
+  });
 
   test('everything survives closing and reopening the database', () async {
     final dir = Directory.systemTemp.createTempSync('queue_db');

@@ -309,7 +309,8 @@ class SqliteQueueRepository implements QueueRepository {
       throw const QueueException('That ticket is no longer in the queue.');
     }
     await _write((txn) async {
-      if (t.syncState == SyncState.pendingCreate) {
+      if (t.syncState == SyncState.pendingCreate &&
+          !(await _sentIds(txn)).contains(ticketId)) {
         // The server never saw it: just forget it.
         await txn.delete('tickets', where: 'id = ?', whereArgs: [ticketId]);
       } else {
@@ -336,6 +337,37 @@ class SqliteQueueRepository implements QueueRepository {
     return rows.map(RowMappers.ticketFromRow).toList();
   }
 
+  /// Ids in the last batch sent. Every batch holds all unsent changes, so an
+  /// unsent ticket that isn't here has never left this device.
+  static const _sentKey = 'sent_ids';
+
+  static Future<Set<String>> _sentIds(Transaction txn) async {
+    final rows = await txn.query(
+      'sync_meta',
+      where: 'key = ?',
+      whereArgs: [_sentKey],
+    );
+    return rows.isEmpty
+        ? const {}
+        : (rows.single['value']! as String).split(',').toSet();
+  }
+
+  @override
+  Future<List<Ticket>> takeChangesToSend() => _db.transaction((txn) async {
+    final rows = await txn.query(
+      'tickets',
+      where: "sync_state != 'synced'",
+      orderBy: 'updated_at',
+    );
+    final pending = rows.map(RowMappers.ticketFromRow).toList();
+    if (pending.isNotEmpty) {
+      await _upsertAll(txn, 'sync_meta', 'key', [
+        {'key': _sentKey, 'value': pending.map((t) => t.id).join(',')},
+      ]);
+    }
+    return pending;
+  });
+
   @override
   Future<void> markSynced(String ticketId, {int? assignedNumber}) async {
     final int count;
@@ -355,6 +387,134 @@ class SqliteQueueRepository implements QueueRepository {
     }
     if (count == 0) throw QueueException('No ticket "$ticketId".');
   }
+
+  // Sync with the server ---------------------------------------------------
+
+  @override
+  Future<void> applyServerChanges({
+    List<OfficeStatus> offices = const [],
+    List<Ticket> tickets = const [],
+    Set<String> confirmedIds = const {},
+    bool markOfficesSynced = true,
+    bool replaceAll = false,
+    required DateTime now,
+  }) => _write((txn) async {
+    if (replaceAll) await _dropUnlisted(txn, tickets, now);
+    // Rows that are special on this device: the user's tickets and unsent
+    // changes. There are only a handful, so read them once.
+    final special = {
+      for (final r in await txn.query(
+        'tickets',
+        columns: ['id', 'is_mine', 'sync_state'],
+        where: "is_mine = 1 OR sync_state != 'synced'",
+      ))
+        r['id']! as String: (
+          mine: r['is_mine'] == 1,
+          pending: r['sync_state'] != SyncState.synced.dbValue,
+          cancelling: r['sync_state'] == SyncState.pendingCancel.dbValue,
+        ),
+    };
+    final merged = <Ticket>[];
+    for (final t in tickets) {
+      final local = special[t.id];
+      if (local == null) {
+        merged.add(t.copyWith(isMine: false, syncState: SyncState.synced));
+      } else if (!local.pending ||
+          // "Created" doesn't confirm a cancel made while it was being sent.
+          (confirmedIds.contains(t.id) &&
+              !(local.cancelling && t.status.isActive))) {
+        merged.add(t.copyWith(isMine: local.mine, syncState: SyncState.synced));
+      } // else: an unsent local change; keep it until the server has it.
+    }
+    await _upsertAll(txn, 'office_status', 'office_id', [
+      for (final o in offices)
+        RowMappers.officeToRow(o.copyWith(syncedAt: now)),
+    ]);
+    await _saveTickets(txn, merged);
+    if (markOfficesSynced) {
+      await txn.update('office_status', {'synced_at': now.toIso8601String()});
+    }
+
+    // Positions for every line touched, plus every office today, so the
+    // "as of" time moves forward even when nothing changed.
+    final lines = {
+      for (final t in merged) (t.officeId, t.serviceDate),
+      for (final r in await txn.query('office_status', columns: ['office_id']))
+        (r['office_id']! as String, RowMappers.date(now)),
+    };
+    for (final (officeId, day) in lines) {
+      await _recompute(txn, officeId, day, now);
+    }
+  });
+
+  /// Removes synced tickets that aren't in a full download ([listed]), except
+  /// the user's finished tickets from earlier days. See `replaceAll` in
+  /// [QueueRepository.applyServerChanges].
+  static Future<void> _dropUnlisted(
+    Transaction txn,
+    List<Ticket> listed,
+    DateTime now,
+  ) async {
+    final ids = {for (final t in listed) t.id};
+    final today = RowMappers.date(now);
+    final batch = txn.batch();
+    final synced = await txn.query('tickets', where: "sync_state = 'synced'");
+    for (final t in synced.map(RowMappers.ticketFromRow)) {
+      if (ids.contains(t.id)) continue;
+      final isToday = t.serviceDate == today;
+      if (t.isMine && isToday && t.status == TicketStatus.waiting) {
+        batch.update(
+          'tickets',
+          {'sync_state': SyncState.pendingCreate.dbValue, 'number': null},
+          where: 'id = ?',
+          whereArgs: [t.id],
+        );
+      } else if (!t.isMine || isToday || t.status.isActive) {
+        batch.delete('tickets', where: 'id = ?', whereArgs: [t.id]);
+      }
+    }
+    await batch.commit(noResult: true);
+  }
+
+  @override
+  Future<void> rollbackPendingChange(
+    String ticketId, {
+    Ticket? serverVersion,
+    required DateTime now,
+  }) async {
+    final local = await getTicket(ticketId);
+    if (local == null) return;
+    await _write((txn) async {
+      if (serverVersion == null) {
+        await txn.delete('tickets', where: 'id = ?', whereArgs: [ticketId]);
+      } else {
+        await _saveTickets(txn, [
+          serverVersion.copyWith(
+            isMine: local.isMine,
+            syncState: SyncState.synced,
+          ),
+        ]);
+      }
+      await _recompute(txn, local.officeId, local.serviceDate, now);
+    });
+  }
+
+  @override
+  Future<String?> readMeta(String key) async {
+    final rows = await _db.query(
+      'sync_meta',
+      where: 'key = ?',
+      whereArgs: [key],
+    );
+    return rows.isEmpty ? null : rows.single['value'] as String?;
+  }
+
+  @override
+  Future<void> writeMeta(String key, String value) => _db.transaction(
+    (txn) => _upsertAll(txn, 'sync_meta', 'key', [
+      {'key': key, 'value': value},
+    ]),
+  );
 
   @override
   Future<int> countTickets() async =>
