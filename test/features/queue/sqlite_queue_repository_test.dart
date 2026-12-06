@@ -456,7 +456,7 @@ void main() {
     await v1.close();
 
     final (v2, v2Repo) = await openRepo(path);
-    expect(await v2.getVersion(), 2);
+    expect(await v2.getVersion(), QueueDatabase.version);
     expect((await v2Repo.getTicket('main-A-1'))!.isMine, isTrue);
     await v2Repo.writeMeta('sync_cursor', '1');
     expect(await v2Repo.readMeta('sync_cursor'), '1');

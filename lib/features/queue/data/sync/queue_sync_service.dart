@@ -175,6 +175,7 @@ class QueueSyncService {
       // 1. Send unsent changes; apply what the server says right away, so
       //    the screen shows the real ticket number before the download.
       final cursor = int.tryParse(await _repo.readMeta(cursorKey) ?? '') ?? 0;
+      await _repo.checkTickets(now: _clock());
       final pending = await _repo.takeChangesToSend();
       var resend = false;
       var results = const <ChangeResult>[];

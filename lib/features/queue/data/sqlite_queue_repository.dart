@@ -3,6 +3,7 @@ import 'dart:math';
 
 import 'package:sqflite_common/sqlite_api.dart';
 
+import '../../../core/security/ticket_cipher.dart';
 import '../domain/entities/enums.dart';
 import '../domain/entities/office_status.dart';
 import '../domain/entities/queue_position.dart';
@@ -16,11 +17,16 @@ import 'row_mappers.dart';
 /// announces its own writes on [changes]. Every public write runs in one
 /// transaction and emits once, after it commits, so listeners never see a
 /// half-finished change (e.g. a new ticket before its position is set).
+///
+/// With a [TicketCipher], the user's own tickets are stored with an encrypted
+/// id and a tamper seal; see [checkTickets].
 class SqliteQueueRepository implements QueueRepository {
-  SqliteQueueRepository(this._db, {Random? random})
-    : _random = random ?? Random.secure();
+  SqliteQueueRepository(this._db, {TicketCipher? cipher, Random? random})
+    : _cipher = cipher,
+      _random = random ?? Random.secure();
 
   final Database _db;
+  final TicketCipher? _cipher;
   final Random _random;
   final _changes = StreamController<void>.broadcast();
 
@@ -125,17 +131,142 @@ class SqliteQueueRepository implements QueueRepository {
   Future<void> saveTickets(List<Ticket> tickets) =>
       _write((txn) => _saveTickets(txn, tickets));
 
-  static Future<void> _saveTickets(Transaction txn, List<Ticket> tickets) =>
-      _upsertAll(txn, 'tickets', 'id', [
-        for (final t in tickets) RowMappers.ticketToRow(t),
-      ]);
+  Future<void> _saveTickets(Transaction txn, List<Ticket> tickets) =>
+      _upsertAll(txn, 'tickets', 'id', [for (final t in tickets) _toRow(t)]);
+
+  // Encryption -------------------------------------------------------------
+
+  /// What the seal covers. Not the position: every sync works it out again.
+  static const _sealed = [
+    'id',
+    'office_id',
+    'service_code',
+    'number',
+    'service_date',
+    'status',
+    'issued_at',
+    'called_at',
+    'completed_at',
+    'counter',
+    'is_mine',
+    'sync_state',
+    'updated_at',
+  ];
+
+  static String _seal(TicketCipher cipher, Map<String, Object?> row) =>
+      cipher.seal([for (final c in _sealed) row[c]]);
+
+  Map<String, Object?> _toRow(Ticket t) {
+    final row = RowMappers.ticketToRow(t);
+    final cipher = _cipher;
+    if (cipher == null) return row;
+    if (!t.isMine) return {...row, 'seal': null};
+    row['id'] = cipher.encryptId(t.id);
+    return {...row, 'seal': _seal(cipher, row)};
+  }
+
+  /// The real id of a stored row.
+  String _idOf(Map<String, Object?> row) {
+    final stored = row['id']! as String;
+    return _cipher?.decryptId(stored) ?? stored;
+  }
+
+  Ticket _fromRow(Map<String, Object?> row) =>
+      RowMappers.ticketFromRow({...row, 'id': _idOf(row)});
+
+  /// Finds a ticket by its real id, however it is stored.
+  (String, List<String>) _byId(String id) => switch (_cipher) {
+    null => ('id = ?', [id]),
+    final c => ('id IN (?, ?)', [id, c.encryptId(id)]),
+  };
+
+  /// Encrypts the user's tickets in a database from before encryption.
+  static Future<void> encryptTickets(Database db, TicketCipher cipher) async {
+    final repo = SqliteQueueRepository(db, cipher: cipher);
+    for (final row in await db.query('tickets', where: 'is_mine = 1')) {
+      await db.update(
+        'tickets',
+        repo._toRow(RowMappers.ticketFromRow(row)),
+        where: 'id = ?',
+        whereArgs: [row['id']],
+      );
+    }
+    // Encrypt the ids of changes already sent, too.
+    final sent = await db.query(
+      'sync_meta',
+      where: 'key = ?',
+      whereArgs: [_sentKey],
+    );
+    for (final row in sent) {
+      final ids = (row['value']! as String).split(',');
+      await db.update(
+        'sync_meta',
+        {'value': ids.map(cipher.encryptId).join(',')},
+        where: 'key = ?',
+        whereArgs: [_sentKey],
+      );
+    }
+  }
+
+  /// [t] as a new ticket the server hasn't confirmed. If the server knows its
+  /// id, it answers with the ticket's real state.
+  static Ticket _unconfirmed(Ticket t) => Ticket(
+    id: t.id,
+    officeId: t.officeId,
+    serviceCode: t.serviceCode,
+    number: null,
+    serviceDate: t.serviceDate,
+    status: TicketStatus.waiting,
+    issuedAt: t.issuedAt,
+    updatedAt: t.updatedAt,
+    isMine: true,
+    syncState: SyncState.pendingCreate,
+  );
+
+  @override
+  Future<int> checkTickets({required DateTime now}) async {
+    final cipher = _cipher;
+    if (cipher == null) return 0;
+    var bad = 0;
+    await _db.transaction((txn) async {
+      final rows = await txn.query(
+        'tickets',
+        where:
+            'is_mine = 1 OR seal IS NOT NULL '
+            "OR id LIKE '${TicketCipher.prefix}%'",
+      );
+      for (final row in rows) {
+        final id = cipher.decryptId(row['id']! as String);
+        if (id != null &&
+            row['is_mine'] == 1 &&
+            row['seal'] == _seal(cipher, row)) {
+          continue;
+        }
+        bad++;
+        await txn.delete('tickets', where: 'id = ?', whereArgs: [row['id']]);
+        if (id == null) continue;
+        try {
+          final t = _unconfirmed(RowMappers.ticketFromRow({...row, 'id': id}));
+          await _saveTickets(txn, [t]);
+          await _recompute(txn, t.officeId, t.serviceDate, now);
+        } on FormatException {
+          // The dates were damaged too; nothing left to send.
+        } on DatabaseException {
+          // It clashes with another active ticket of the user's.
+        }
+      }
+    });
+    if (bad > 0) _notify();
+    return bad;
+  }
 
   @override
   Future<Ticket?> getTicket(String id) => _ticket(_db, id);
 
-  static Future<Ticket?> _ticket(DatabaseExecutor db, String id) async {
-    final rows = await db.query('tickets', where: 'id = ?', whereArgs: [id]);
-    return rows.isEmpty ? null : RowMappers.ticketFromRow(rows.single);
+  Future<Ticket?> _ticket(DatabaseExecutor db, String id) async {
+    final (where, args) = _byId(id);
+    final rows = await db.query('tickets', where: where, whereArgs: args);
+    return rows.isEmpty ? null : _fromRow(rows.first);
   }
 
   @override
@@ -158,7 +289,7 @@ class SqliteQueueRepository implements QueueRepository {
       // Unnumbered (offline) tickets go to the end of their line.
       orderBy: 'service_code, number IS NULL, number, issued_at',
     );
-    return rows.map(RowMappers.ticketFromRow).toList();
+    return rows.map(_fromRow).toList();
   }
 
   @override
@@ -168,7 +299,7 @@ class SqliteQueueRepository implements QueueRepository {
       where: 'is_mine = 1${activeOnly ? ' AND status IN $_active' : ''}',
       orderBy: 'issued_at DESC',
     );
-    return rows.map(RowMappers.ticketFromRow).toList();
+    return rows.map(_fromRow).toList();
   }
 
   @override
@@ -310,9 +441,10 @@ class SqliteQueueRepository implements QueueRepository {
     }
     await _write((txn) async {
       if (t.syncState == SyncState.pendingCreate &&
-          !(await _sentIds(txn)).contains(ticketId)) {
+          !(await _sentIds(txn)).contains(_sentId(ticketId))) {
         // The server never saw it: just forget it.
-        await txn.delete('tickets', where: 'id = ?', whereArgs: [ticketId]);
+        final (where, args) = _byId(ticketId);
+        await txn.delete('tickets', where: where, whereArgs: args);
       } else {
         await _saveTickets(txn, [
           t.copyWith(
@@ -334,12 +466,14 @@ class SqliteQueueRepository implements QueueRepository {
       where: "sync_state != 'synced'",
       orderBy: 'updated_at',
     );
-    return rows.map(RowMappers.ticketFromRow).toList();
+    return rows.map(_fromRow).toList();
   }
 
   /// Ids in the last batch sent. Every batch holds all unsent changes, so an
   /// unsent ticket that isn't here has never left this device.
   static const _sentKey = 'sent_ids';
+
+  String _sentId(String id) => _cipher?.encryptId(id) ?? id;
 
   static Future<Set<String>> _sentIds(Transaction txn) async {
     final rows = await txn.query(
@@ -359,10 +493,10 @@ class SqliteQueueRepository implements QueueRepository {
       where: "sync_state != 'synced'",
       orderBy: 'updated_at',
     );
-    final pending = rows.map(RowMappers.ticketFromRow).toList();
+    final pending = rows.map(_fromRow).toList();
     if (pending.isNotEmpty) {
       await _upsertAll(txn, 'sync_meta', 'key', [
-        {'key': _sentKey, 'value': pending.map((t) => t.id).join(',')},
+        {'key': _sentKey, 'value': pending.map((t) => _sentId(t.id)).join(',')},
       ]);
     }
     return pending;
@@ -370,22 +504,19 @@ class SqliteQueueRepository implements QueueRepository {
 
   @override
   Future<void> markSynced(String ticketId, {int? assignedNumber}) async {
-    final int count;
+    final t = await getTicket(ticketId);
+    if (t == null) throw QueueException('No ticket "$ticketId".');
     try {
-      count = await _write(
-        (txn) => txn.update(
-          'tickets',
-          {'sync_state': SyncState.synced.dbValue, 'number': ?assignedNumber},
-          where: 'id = ?',
-          whereArgs: [ticketId],
-        ),
+      await _write(
+        (txn) => _saveTickets(txn, [
+          t.copyWith(number: assignedNumber, syncState: SyncState.synced),
+        ]),
       );
     } on QueueException {
       throw QueueException(
         'Ticket number $assignedNumber is already used in this line.',
       );
     }
-    if (count == 0) throw QueueException('No ticket "$ticketId".');
   }
 
   // Sync with the server ---------------------------------------------------
@@ -408,7 +539,7 @@ class SqliteQueueRepository implements QueueRepository {
         columns: ['id', 'is_mine', 'sync_state'],
         where: "is_mine = 1 OR sync_state != 'synced'",
       ))
-        r['id']! as String: (
+        _idOf(r): (
           mine: r['is_mine'] == 1,
           pending: r['sync_state'] != SyncState.synced.dbValue,
           cancelling: r['sync_state'] == SyncState.pendingCancel.dbValue,
@@ -450,7 +581,7 @@ class SqliteQueueRepository implements QueueRepository {
   /// Removes synced tickets that aren't in a full download ([listed]), except
   /// the user's finished tickets from earlier days. See `replaceAll` in
   /// [QueueRepository.applyServerChanges].
-  static Future<void> _dropUnlisted(
+  Future<void> _dropUnlisted(
     Transaction txn,
     List<Ticket> listed,
     DateTime now,
@@ -458,22 +589,20 @@ class SqliteQueueRepository implements QueueRepository {
     final ids = {for (final t in listed) t.id};
     final today = RowMappers.date(now);
     final batch = txn.batch();
+    final resend = <Ticket>[];
     final synced = await txn.query('tickets', where: "sync_state = 'synced'");
-    for (final t in synced.map(RowMappers.ticketFromRow)) {
+    for (final t in synced.map(_fromRow)) {
       if (ids.contains(t.id)) continue;
       final isToday = t.serviceDate == today;
       if (t.isMine && isToday && t.status == TicketStatus.waiting) {
-        batch.update(
-          'tickets',
-          {'sync_state': SyncState.pendingCreate.dbValue, 'number': null},
-          where: 'id = ?',
-          whereArgs: [t.id],
-        );
+        resend.add(_unconfirmed(t));
       } else if (!t.isMine || isToday || t.status.isActive) {
-        batch.delete('tickets', where: 'id = ?', whereArgs: [t.id]);
+        final (where, args) = _byId(t.id);
+        batch.delete('tickets', where: where, whereArgs: args);
       }
     }
     await batch.commit(noResult: true);
+    await _saveTickets(txn, resend);
   }
 
   @override
@@ -486,7 +615,8 @@ class SqliteQueueRepository implements QueueRepository {
     if (local == null) return;
     await _write((txn) async {
       if (serverVersion == null) {
-        await txn.delete('tickets', where: 'id = ?', whereArgs: [ticketId]);
+        final (where, args) = _byId(ticketId);
+        await txn.delete('tickets', where: where, whereArgs: args);
       } else {
         await _saveTickets(txn, [
           serverVersion.copyWith(

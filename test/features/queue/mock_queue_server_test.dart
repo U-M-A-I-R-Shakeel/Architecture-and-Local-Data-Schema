@@ -3,6 +3,8 @@ import 'dart:io';
 import 'dart:math';
 
 import 'package:flutter_test/flutter_test.dart';
+import 'package:queue_system/features/queue/data/remote/queue_api.dart';
+import 'package:queue_system/core/network/api_client.dart';
 import 'package:queue_system/features/queue/data/remote/mock_queue_server.dart';
 import 'package:queue_system/features/queue/data/remote/mock_server_host.dart';
 import 'package:queue_system/features/queue/data/remote/network_profile.dart';
@@ -139,4 +141,20 @@ void main() {
       inInclusiveRange(expected - 100, expected + 1500),
     );
   });
+
+  for (final hour in [0, 8, 11, 20]) {
+    test('"now serving" follows the queue at $hour:00', () async {
+      final server = await MockQueueServer.start(
+        ticketCount: 300,
+        clock: () => DateTime(2026, 12, 5, hour, 20),
+      );
+      addTearDown(server.close);
+      final called = server.advance()!;
+      final client = ApiClient(baseUrl: server.baseUrl);
+      addTearDown(client.close);
+      final page = await QueueApi(client).fetchChanges(0);
+      final main = page.offices.firstWhere((o) => o.officeId == 'main');
+      expect(main.nowServing, called.code);
+    });
+  }
 }

@@ -5,10 +5,11 @@ their **queue position** and each office's **status** are stored on the
 phone, so the app keeps working with no internet connection, plus the
 reactive **dashboard** that shows them (Task 8).
 
-<img src="docs/screenshot.png" alt="Dashboard: ticket A-147, position 21, about 30 minutes, data marked out of date" width="320">
+<img src="docs/screenshot.jpg" alt="Dashboard: ticket A-147, position 21, about 30 minutes, data marked out of date" width="320">
 
 ## Contents
 
+- [Low-end devices and security](#low-end-devices-and-security)
 - [Network layer](#network-layer)
 - [Task 8: Queue dashboard](#task-8-queue-dashboard)
 - [What's here](#whats-here)
@@ -21,6 +22,49 @@ reactive **dashboard** that shows them (Task 8).
 - [Storage trade-offs](#storage-trade-offs)
 - [Tests](#tests)
 - [Fixes](#fixes)
+
+## Low-end devices and security
+
+Measured on an Android 16 emulator limited to 1 GB of RAM and 2 CPU cores,
+with release builds.
+
+| | Before | After |
+|---|---|---|
+| Cold start to first frame (median of 10) | 2.05 s | 1.10 s |
+| Memory after reopening the app 15 times | 252 MB | 67 MB |
+| Memory when idle | 96 MB | 92–94 MB |
+| APK (arm64) | 16.2 MB | 15.4 MB |
+
+An empty Flutter app uses 79 MB on the same emulator.
+
+- **Memory leak fixed.** When Android closed the screen to free memory, the
+  mock server kept running, and each reopening added another one. It now
+  stops with the screen. Widget tests also fail on leaks
+  ([`flutter_test_config.dart`](test/flutter_test_config.dart)).
+- **Faster start.** The first frame no longer waits for the database and
+  server. Most of the gain comes from using Flutter's Skia renderer instead of
+  Impeller on Android (one setting in `AndroidManifest.xml`). The emulator
+  draws in software, so check this on a real phone too.
+- **Smaller app.** Removed the unused `cupertino_icons` and stripped debug
+  symbols from the release build.
+
+### Local data protection
+
+- **Encrypted ticket ID.** The user's ticket ID is stored with AES-256-GCM
+  ([`ticket_cipher.dart`](lib/core/security/ticket_cipher.dart)). The key is
+  protected by the Android Keystore or the iOS Keychain.
+- **Tamper check.** Each of the user's tickets has an HMAC-SHA256 seal. If
+  someone edits the row, the app stops trusting it and gets the real ticket
+  from the server.
+- **Limits.** Other people's tickets and office data are not sealed; a full
+  sync replaces them. Someone in full control of the phone while the app is
+  running can still get around this.
+
+### Build the small release
+
+```bash
+flutter build apk --release --split-per-abi --obfuscate --split-debug-info=build/symbols
+```
 
 ## Network layer
 
@@ -169,10 +213,12 @@ server assigns its number.
 
 ```
 lib/
-├── main.dart                         Starts storage, mock server, sync and UI
+├── main.dart                         Shows the first screen at once
+├── app_services.dart                 Starts storage, mock server and sync
 ├── core/
 │   ├── database/queue_database.dart  Schema, indexes, migrations
-│   └── network/                      API client, network monitor
+│   ├── network/                      API client, network monitor
+│   └── security/                     Ticket encryption, device key
 └── features/queue/
     ├── domain/                       Plain Dart, no Flutter or database code
     │   ├── entities/                 Ticket, OfficeStatus, QueuePosition, enums
@@ -210,7 +256,7 @@ Requires Flutter 3.35 (Dart 3.9).
 ```bash
 flutter pub get
 flutter run                                    # the app (iOS or Android)
-flutter test                                   # 81 tests
+flutter test                                   # 96 tests
 dart run tool/generate_sample_data.dart        # regenerate sample_data/
 ```
 
@@ -271,7 +317,7 @@ Not stored; built by the repository from a ticket and its office.
 
 ## Database schema
 
-SQLite, version 2, defined in
+SQLite, version 3, defined in
 [`queue_database.dart`](lib/core/database/queue_database.dart).
 
 ```
@@ -295,6 +341,7 @@ office_status (1) ───< tickets (many)
 | `idx_tickets_mine`, `idx_tickets_pending` | Quick lookups of "my tickets" and unsynced changes. |
 | CHECK on `status`, `sync_state`, `is_open`, `is_mine` | Only known values can be stored. |
 | Foreign key `tickets.office_id` | Tickets always belong to a known office. |
+| `tickets.seal` | Tamper seal on the user's own tickets. |
 | `sync_meta` table (key, value) | Sync bookkeeping, such as how far this phone has read the server's changes. |
 
 To change the schema, raise `QueueDatabase.version` and add that version's
@@ -350,6 +397,7 @@ pattern.
 | `recomputePositions(officeId, date, now:)` | Recalculate positions from local data. |
 | `requestTicketOffline(...)`, `cancelMyTicket(...)` | Offline actions. |
 | `getPendingChanges()`, `markSynced(id, assignedNumber:)` | Sync outbox. `markSynced` throws `QueueException` for an unknown ticket or a number already in use. |
+| `checkTickets(now:)` | Finds the user's tickets that were edited outside the app. |
 | `takeChangesToSend()`, `applyServerChanges(...)`, `rollbackPendingChange(...)` | Used by the background sync: send, merge the server's data, undo a refused change. |
 | `readMeta(key)`, `writeMeta(key, value)` | Sync bookkeeping. |
 | `countTickets()` | Row count. |
@@ -409,7 +457,7 @@ Hive, Isar and shared_preferences, and the costs of this choice, is in
 
 ## Tests
 
-`flutter test` runs 81 tests:
+`flutter test` runs 96 tests:
 
 | File | Covers |
 |---|---|
@@ -423,6 +471,8 @@ Hive, Isar and shared_preferences, and the costs of this choice, is in
 | `queue_sync_service_test.dart` | Optimistic updates, undo, offline changes, lost answers, syncing on 2G |
 | `sync_edge_cases_test.dart` | Server restarts, cancelling while a ticket is being sent, HTML error pages, stalled downloads |
 | `sync_payload_test.dart` | Measures sync payloads on Wi-Fi and 2G |
+| `ticket_security_test.dart` | Encryption, edited tickets put right, encrypting an older database |
+| `mock_server_host_test.dart` | The mock server stops with the app |
 
 ## Fixes
 

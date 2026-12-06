@@ -25,18 +25,29 @@ class MockServerHost {
     final isolate = await Isolate.spawn(_main, (
       ready.sendPort,
       profile.name,
+      Isolate.current,
     ), debugName: 'mock-queue-server');
     final port = await ready.first as int;
     ready.close();
     return MockServerHost._(isolate, Uri.parse('http://127.0.0.1:$port'));
   }
 
-  static Future<void> _main((SendPort, String) args) async {
-    final (reply, profileName) = args;
+  static Future<void> _main((SendPort, String, Isolate) args) async {
+    final (reply, profileName, app) = args;
+    // On a phone short of memory, Android destroys the app's screen but keeps
+    // the process. Without this the server would live on, and every reopening
+    // would add another one.
+    final appGone = ReceivePort();
+    app.addOnExitListener(appGone.sendPort);
     final server = await MockQueueServer.start(
       profile: NetworkProfile.byName(profileName),
+      // The port is known before the queue data is built, and connections
+      // wait until then, so the app needn't.
+      onBound: reply.send,
     );
-    reply.send(server.port);
+    await appGone.first;
+    await server.close();
+    Isolate.exit();
   }
 
   void stop() => _isolate.kill(priority: Isolate.immediate);

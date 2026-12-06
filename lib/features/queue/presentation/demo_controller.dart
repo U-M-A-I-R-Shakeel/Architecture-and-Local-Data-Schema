@@ -65,6 +65,7 @@ class DemoController extends ChangeNotifier {
   @override
   void dispose() {
     _live?.cancel();
+    _controls.close();
     super.dispose();
   }
 }

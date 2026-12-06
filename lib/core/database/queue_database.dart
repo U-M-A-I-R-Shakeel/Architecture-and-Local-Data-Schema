@@ -6,22 +6,34 @@ import 'package:sqflite_common/sqlite_api.dart';
 /// in plain Dart tools and tests (sqflite_common_ffi).
 abstract final class QueueDatabase {
   static const fileName = 'queue.db';
-  static const version = 2;
+  static const version = 3;
 
   /// Opens (creating or upgrading) the database. [atVersion] is for tests
   /// that need an older schema, e.g. to check an upgrade.
+  ///
+  /// [encryptTickets] runs once when upgrading a database from before ticket
+  /// encryption (version 3).
   static Future<Database> open(
     DatabaseFactory factory,
     String path, {
     int atVersion = version,
+    Future<void> Function(Database db)? encryptTickets,
   }) => factory.openDatabase(
     path,
     options: OpenDatabaseOptions(
       version: atVersion,
       singleInstance: false,
-      onConfigure: (db) => db.execute('PRAGMA foreign_keys = ON'),
+      onConfigure: (db) async {
+        await db.execute('PRAGMA foreign_keys = ON');
+        // Overwrite deleted data, so old ticket ids don't linger in the file.
+        // (A query, because this pragma returns a row.)
+        await db.rawQuery('PRAGMA secure_delete = ON');
+      },
       onCreate: (db, _) => _migrate(db, 0, atVersion),
-      onUpgrade: _migrate,
+      onUpgrade: (db, from, to) async {
+        await _migrate(db, from, to);
+        if (from < 3 && to >= 3) await encryptTickets?.call(db);
+      },
     ),
   );
 
@@ -104,5 +116,7 @@ abstract final class QueueDatabase {
         value TEXT NOT NULL
       )''',
     ],
+    // Tamper seal on the user's own tickets.
+    3: ['ALTER TABLE tickets ADD COLUMN seal TEXT'],
   };
 }

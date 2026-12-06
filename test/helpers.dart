@@ -1,4 +1,7 @@
+import 'dart:typed_data';
+
 import 'package:queue_system/core/database/queue_database.dart';
+import 'package:queue_system/core/security/ticket_cipher.dart';
 import 'package:queue_system/features/queue/data/sqlite_queue_repository.dart';
 import 'package:queue_system/features/queue/domain/entities/enums.dart';
 import 'package:queue_system/features/queue/domain/entities/office_status.dart';
@@ -8,13 +11,16 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 final now = DateTime(2026, 11, 21, 12, 30);
 const day = '2026-11-21';
 
+/// Tests use encryption too, like the app.
+final cipher = TicketCipher(Uint8List.fromList(List.filled(32, 7)));
+
 Future<(Database, SqliteQueueRepository)> openRepo([String? path]) async {
   sqfliteFfiInit();
   final db = await QueueDatabase.open(
     databaseFactoryFfi,
     path ?? inMemoryDatabasePath,
   );
-  return (db, SqliteQueueRepository(db));
+  return (db, SqliteQueueRepository(db, cipher: cipher));
 }
 
 OfficeStatus office(

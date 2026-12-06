@@ -41,8 +41,17 @@ class MockQueueServer {
     for (final o in data.offices) {
       _setOffice(o);
     }
+    // Before opening time the sample day is later than now. Move its calls
+    // back, or customers called from now on would seem to come first.
+    final ahead = data.now.difference(_clock());
     for (final t in data.tickets) {
-      _setTicket(t.copyWith(isMine: false, position: () => null));
+      _setTicket(
+        t.copyWith(
+          isMine: false,
+          position: () => null,
+          calledAt: ahead.isNegative ? null : t.calledAt?.subtract(ahead),
+        ),
+      );
     }
   }
 
@@ -57,12 +66,14 @@ class MockQueueServer {
     Random? random,
     int ticketCount = 1000,
     void Function(String line)? log,
+    void Function(int port)? onBound,
   }) async {
     final now = (clock ?? DateTime.now)();
     final http = await HttpServer.bind(
       address ?? InternetAddress.loopbackIPv4,
       port,
     );
+    onBound?.call(http.port);
     final server = MockQueueServer._(
       http,
       clock ?? DateTime.now,
@@ -110,7 +121,7 @@ class MockQueueServer {
   /// and the app knows to download everything again.
   final int _oldest;
   late int _cursor;
-  final _hangs = <(Completer<void>, Timer)>[];
+  final _hangs = <(Completer<void>, Timer)>{};
 
   void _setOffice(OfficeStatus o) {
     _offices[o.officeId] = o;
@@ -123,7 +134,7 @@ class MockQueueServer {
   }
 
   Future<void> close() async {
-    for (final (c, timer) in _hangs) {
+    for (final (c, timer) in _hangs.toList()) {
       timer.cancel();
       if (!c.isCompleted) c.complete();
     }
@@ -201,13 +212,15 @@ class MockQueueServer {
       d == Duration.zero ? Future.value() : Future.delayed(d);
 
   /// Waits until [close] or 3 minutes: long past any sane client timeout.
-  Future<void> _hang() {
+  Future<void> _hang() async {
     final c = Completer<void>();
     final timer = Timer(const Duration(minutes: 3), () {
       if (!c.isCompleted) c.complete();
     });
-    _hangs.add((c, timer));
-    return c.future;
+    final hang = (c, timer);
+    _hangs.add(hang);
+    await c.future;
+    _hangs.remove(hang);
   }
 
   /// Closes the connection without an answer, like a lost signal. The

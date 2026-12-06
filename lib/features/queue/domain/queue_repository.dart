@@ -96,6 +96,12 @@ abstract interface class QueueRepository {
   /// arrives, so [cancelMyTicket] tells the server instead of just deleting.
   Future<List<Ticket>> takeChangesToSend();
 
+  /// Checks that nobody edited the user's tickets in local storage. A ticket
+  /// that was edited is no longer trusted: it is sent again, so the server
+  /// answers with the real one. One that can't be read at all is removed.
+  /// Returns how many were affected.
+  Future<int> checkTickets({required DateTime now});
+
   /// Records that the server accepted a pending change. [assignedNumber] is
   /// the number the server gave a ticket created offline.
   Future<void> markSynced(String ticketId, {int? assignedNumber});
