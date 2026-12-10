@@ -1,17 +1,27 @@
-# Queue System — Local Data Model
+# Queue System
 
-The offline data layer for a queue (ticketing) app: how the user's **ticket**,
-their **queue position** and each office's **status** are stored on the
-phone, so the app keeps working with no internet connection, plus the
-reactive **dashboard** that shows them (Task 8).
+An offline-first Flutter app that shows people their place in a queue (ticket,
+position, estimated wait) and keeps working on a 2G connection or with none.
 
-<img src="docs/screenshot.jpg" alt="Dashboard: ticket A-147, position 21, about 30 minutes, data marked out of date" width="320">
+- **Handover:** how to build, test and release, architecture and performance:
+  [`docs/HANDOVER.md`](docs/HANDOVER.md)
+- **Demo:** [`docs/demo.mp4`](docs/demo.mp4) (2 min, low-RAM device on simulated 2G)
+
+<img src="docs/screenshot.jpg" alt="Dashboard: ticket A-168 at Main Branch, 37th in line, about 54 minutes, up to date on 2G" width="320">
+
+```bash
+flutter pub get && flutter run     # try it
+flutter test                       # 96 tests
+tool/release.sh                    # release build into dist/
+```
+
+The sections below go into detail on each part.
 
 ## Contents
 
 - [Low-end devices and security](#low-end-devices-and-security)
 - [Network layer](#network-layer)
-- [Task 8: Queue dashboard](#task-8-queue-dashboard)
+- [Queue dashboard](#queue-dashboard)
 - [What's here](#whats-here)
 - [Run it](#run-it)
 - [Entities](#entities)
@@ -30,9 +40,9 @@ with release builds.
 
 | | Before | After |
 |---|---|---|
-| Cold start to first frame (median of 10) | 2.05 s | 1.10 s |
+| Cold start to first frame (median of 10) | 2.05 s | 0.94 s |
 | Memory after reopening the app 15 times | 252 MB | 67 MB |
-| Memory when idle | 96 MB | 92–94 MB |
+| Memory when idle | 96 MB | 79–94 MB |
 | APK (arm64) | 16.2 MB | 15.4 MB |
 
 An empty Flutter app uses 79 MB on the same emulator.
@@ -115,7 +125,7 @@ The mock server keeps its data in memory, so it starts fresh with the app. A
 ticket the user was waiting with is sent again and gets a new number at the
 end of the line.
 
-## Task 8: Queue dashboard
+## Queue dashboard
 
 The main screen shows the user's place in line. It updates the moment local
 storage changes, has proper loading and empty states, and stays smooth while

@@ -2,7 +2,7 @@
     <!-- Needed even for the local mock server on 127.0.0.1. -->
     <uses-permission android:name="android.permission.INTERNET"/>
     <application
-        android:label="queue_system"
+        android:label="Queue System"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="false"
